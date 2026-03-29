@@ -2,8 +2,7 @@ const express = require('express');
 const next = require('next');
 const http = require('http');
 const { Server } = require('socket.io');
-const sqlite3 = require('sqlite3').verbose();
-const { open } = require('sqlite');
+const Database = require('better-sqlite3');
 const xlsx = require('xlsx');
 const cors = require('cors');
 const fs = require('fs');
@@ -16,13 +15,13 @@ const handle = app.getRequestHandler();
 const PORT = process.env.PORT || 3000;
 
 // Initialize Database
-async function initDb() {
-  const db = await open({
-    filename: path.join(__dirname, 'database.sqlite'),
-    driver: sqlite3.Database
-  });
+function initDb() {
+  const db = new Database(path.join(__dirname, 'database.sqlite'));
+  
+  // Enable WAL mode for better performance
+  db.pragma('journal_mode = WAL');
 
-  await db.exec(`
+  db.exec(`
     CREATE TABLE IF NOT EXISTS teams (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       name TEXT UNIQUE,
@@ -50,12 +49,13 @@ async function initDb() {
 
   // Seed default teams
   const teams = ['VC Vikings', 'Deadly Deans', 'Academic Avengers', 'Marketing Muketers'];
+  const insertTeam = db.prepare('INSERT OR IGNORE INTO teams (name, budget) VALUES (?, 150)');
   for (const team of teams) {
-    await db.run('INSERT OR IGNORE INTO teams (name, budget) VALUES (?, 150)', [team]);
+    insertTeam.run(team);
   }
   
   // Auto-Load Players from Excel if DB is empty
-  const playersCount = await db.get('SELECT COUNT(*) as count FROM players');
+  const playersCount = db.prepare('SELECT COUNT(*) as count FROM players').get();
   if (playersCount.count === 0) {
      const filePath = path.join(__dirname, 'data', 'PlayersForm_SSL26 (Responses).xlsx');
      const legacyPath = path.join(__dirname, '..', 'PlayersForm_SSL26 (Responses).xlsx');
@@ -66,18 +66,18 @@ async function initDb() {
         const sheet = workbook.Sheets[workbook.SheetNames[0]];
         const data = xlsx.utils.sheet_to_json(sheet);
         
-        const insertStmt = await db.prepare('INSERT INTO players (name, sports, contact, base_price, status, position, special_note) VALUES (?, ?, ?, ?, ?, ?, ?)');
-        for (const row of data) {
-          const name = row['Name'] || 'Unknown';
-          const sports = row['Sports you play ?'] || 'Unknown';
-          const contact = row['Contact No. (WhatsApp Preferably) : '] ? String(row['Contact No. (WhatsApp Preferably) : ']) : 'Unknown';
-          
-          const position = row['Any position you prefer for particular sport? (Write your response like (Sports Name, Position)'] || '';
-          const special_note = row['Anything else you want to provide to owners so they can select you in their team ? (Optional)'] || '';
-          
-          await insertStmt.run([name, sports, contact, 1.0, 'unsold', position, special_note]);
-        }
-        await insertStmt.finalize();
+        const insertStmt = db.prepare('INSERT INTO players (name, sports, contact, base_price, status, position, special_note) VALUES (?, ?, ?, ?, ?, ?, ?)');
+        const insertMany = db.transaction((rows) => {
+          for (const row of rows) {
+            const name = row['Name'] || 'Unknown';
+            const sports = row['Sports you play ?'] || 'Unknown';
+            const contact = row['Contact No. (WhatsApp Preferably) : '] ? String(row['Contact No. (WhatsApp Preferably) : ']) : 'Unknown';
+            const position = row['Any position you prefer for particular sport? (Write your response like (Sports Name, Position)'] || '';
+            const special_note = row['Anything else you want to provide to owners so they can select you in their team ? (Optional)'] || '';
+            insertStmt.run(name, sports, contact, 1.0, 'unsold', position, special_note);
+          }
+        });
+        insertMany(data);
         console.log(`Successfully loaded ${data.length} players.`);
      }
   }
@@ -96,15 +96,15 @@ let auctionState = {
 };
 
 // Function to export sold results to Excel (Updated for Team tabs)
-async function exportResultsToExcel(db, io) {
+function exportResultsToExcel(db, io) {
   try {
      const wb = xlsx.utils.book_new();
      
      // Get all teams
-     const teams = await db.all('SELECT * FROM teams');
+     const teams = db.prepare('SELECT * FROM teams').all();
      
      for (const team of teams) {
-         const teamPlayers = await db.all('SELECT name as "Player Name", sports as "Sports", sold_price as "Bought Price (Cr)", position as "Position" FROM players WHERE team_id = ? AND status = "sold"', [team.id]);
+         const teamPlayers = db.prepare('SELECT name as "Player Name", sports as "Sports", sold_price as "Bought Price (Cr)", position as "Position" FROM players WHERE team_id = ? AND status = "sold"').all(team.id);
          
          // Create the sheet data with the players
          const sheetData = [...teamPlayers];
@@ -128,7 +128,7 @@ async function exportResultsToExcel(db, io) {
          xlsx.utils.book_append_sheet(wb, wsTeam, safeTeamName);
      }
      
-     const unsoldPlayers = await db.all('SELECT name as "Player Name", sports as "Sports", position as "Position" FROM players WHERE status = "unsold"');
+     const unsoldPlayers = db.prepare('SELECT name as "Player Name", sports as "Sports", position as "Position" FROM players WHERE status = "unsold"').all();
      if (unsoldPlayers.length > 0) {
        const wsUnsold = xlsx.utils.json_to_sheet(unsoldPlayers);
        xlsx.utils.book_append_sheet(wb, wsUnsold, 'Unsold Players');
@@ -147,8 +147,8 @@ async function exportResultsToExcel(db, io) {
   }
 }
 
-app.prepare().then(async () => {
-  const db = await initDb();
+app.prepare().then(() => {
+  const db = initDb();
   
   const server = express();
   server.use(cors());
@@ -159,24 +159,24 @@ app.prepare().then(async () => {
     cors: { origin: '*' }
   });
 
-  server.get('/api/teams', async (req, res) => {
-    const teams = await db.all('SELECT * FROM teams');
+  server.get('/api/teams', (req, res) => {
+    const teams = db.prepare('SELECT * FROM teams').all();
     res.json(teams);
   });
 
-  server.get('/api/players', async (req, res) => {
-    const players = await db.all('SELECT players.*, teams.name as team_name FROM players LEFT JOIN teams ON players.team_id = teams.id');
+  server.get('/api/players', (req, res) => {
+    const players = db.prepare('SELECT players.*, teams.name as team_name FROM players LEFT JOIN teams ON players.team_id = teams.id').all();
     res.json(players);
   });
   
   // Real-time Socket Event Handlers
   io.on('connection', (socket) => {
     
-    const broadcastState = async () => {
-      const teams = await db.all('SELECT * FROM teams');
+    const broadcastState = () => {
+      const teams = db.prepare('SELECT * FROM teams').all();
       let activePlayer = null;
       if (auctionState.activePlayerId) {
-        activePlayer = await db.get('SELECT * FROM players WHERE id = ?', auctionState.activePlayerId);
+        activePlayer = db.prepare('SELECT * FROM players WHERE id = ?').get(auctionState.activePlayerId);
       }
       io.emit('sync_state', {
         teams,
@@ -188,10 +188,10 @@ app.prepare().then(async () => {
     // Initial broadcast
     broadcastState();
 
-    const setPlayerActive = async (playerId) => {
+    const setPlayerActive = (playerId) => {
       if (auctionState.timerInterval) clearInterval(auctionState.timerInterval);
       
-      const player = await db.get('SELECT * FROM players WHERE id = ?', [playerId]);
+      const player = db.prepare('SELECT * FROM players WHERE id = ?').get(playerId);
       if (player) {
          auctionState.activePlayerId = playerId;
          
@@ -230,17 +230,13 @@ app.prepare().then(async () => {
                  auctionState.status = 'sold';
                  // Auto-sell logic if bid exists
                  if (auctionState.leadingTeamId) {
-                     db.run('UPDATE players SET status = ?, team_id = ?, sold_price = ? WHERE id = ?', ['sold', auctionState.leadingTeamId, auctionState.currentBid, auctionState.activePlayerId])
-                     .then(() => {
-                         db.run('UPDATE teams SET budget = budget - ?, players_count = players_count + 1 WHERE id = ?', [auctionState.currentBid, auctionState.leadingTeamId])
-                         .then(async () => {
-                             await exportResultsToExcel(db, io);
-                             broadcastState();
-                         });
-                     });
+                     db.prepare('UPDATE players SET status = ?, team_id = ?, sold_price = ? WHERE id = ?').run('sold', auctionState.leadingTeamId, auctionState.currentBid, auctionState.activePlayerId);
+                     db.prepare('UPDATE teams SET budget = budget - ?, players_count = players_count + 1 WHERE id = ?').run(auctionState.currentBid, auctionState.leadingTeamId);
+                     exportResultsToExcel(db, io);
+                     broadcastState();
                  } else {
-                     db.run('UPDATE players SET status = ? WHERE id = ?', ['unsold', auctionState.activePlayerId])
-                     .then(() => broadcastState());
+                     db.prepare('UPDATE players SET status = ? WHERE id = ?').run('unsold', auctionState.activePlayerId);
+                     broadcastState();
                  }
               }
               io.emit('timer_update', { timer: auctionState.timer, status: auctionState.status });
@@ -249,38 +245,38 @@ app.prepare().then(async () => {
        broadcastState();
     };
 
-    socket.on('admin_set_player', async (playerId) => {
-      await setPlayerActive(playerId);
+    socket.on('admin_set_player', (playerId) => {
+      setPlayerActive(playerId);
     });
 
-    socket.on('admin_next_player', async () => {
+    socket.on('admin_next_player', () => {
        const currentPlayerId = auctionState.activePlayerId || 0;
-       let nextPlayer = await db.get('SELECT id FROM players WHERE id > ? AND status = "unsold" ORDER BY id ASC LIMIT 1', [currentPlayerId]);
+       let nextPlayer = db.prepare('SELECT id FROM players WHERE id > ? AND status = "unsold" ORDER BY id ASC LIMIT 1').get(currentPlayerId);
        
        if (!nextPlayer) {
-          nextPlayer = await db.get('SELECT id FROM players WHERE id > ? ORDER BY id ASC LIMIT 1', [currentPlayerId]);
+          nextPlayer = db.prepare('SELECT id FROM players WHERE id > ? ORDER BY id ASC LIMIT 1').get(currentPlayerId);
        }
        if (!nextPlayer) {
-          nextPlayer = await db.get('SELECT id FROM players ORDER BY id ASC LIMIT 1');
+          nextPlayer = db.prepare('SELECT id FROM players ORDER BY id ASC LIMIT 1').get();
        }
        
        if (nextPlayer) {
-           await setPlayerActive(nextPlayer.id);
+           setPlayerActive(nextPlayer.id);
        }
     });
 
-    socket.on('admin_prev_player', async () => {
+    socket.on('admin_prev_player', () => {
        const currentPlayerId = auctionState.activePlayerId || 999999;
-       let prevPlayer = await db.get('SELECT id FROM players WHERE id < ? AND status = "unsold" ORDER BY id DESC LIMIT 1', [currentPlayerId]);
+       let prevPlayer = db.prepare('SELECT id FROM players WHERE id < ? AND status = "unsold" ORDER BY id DESC LIMIT 1').get(currentPlayerId);
        
        if (!prevPlayer) {
-          prevPlayer = await db.get('SELECT id FROM players WHERE id < ? ORDER BY id DESC LIMIT 1', [currentPlayerId]);
+          prevPlayer = db.prepare('SELECT id FROM players WHERE id < ? ORDER BY id DESC LIMIT 1').get(currentPlayerId);
        }
        if (!prevPlayer) {
-          prevPlayer = await db.get('SELECT id FROM players ORDER BY id DESC LIMIT 1');
+          prevPlayer = db.prepare('SELECT id FROM players ORDER BY id DESC LIMIT 1').get();
        }
        if (prevPlayer) {
-           await setPlayerActive(prevPlayer.id);
+           setPlayerActive(prevPlayer.id);
        }
     });
 
@@ -288,9 +284,9 @@ app.prepare().then(async () => {
        triggerTimer();
     });
 
-    socket.on('admin_place_bid', async (data) => {
+    socket.on('admin_place_bid', (data) => {
        // data = { teamId, amount }
-       const team = await db.get('SELECT budget FROM teams WHERE id = ?', [data.teamId]);
+       const team = db.prepare('SELECT budget FROM teams WHERE id = ?').get(data.teamId);
        if (!team) return;
        if (data.amount > team.budget) {
            socket.emit('error_msg', 'Budget exceeded!');
@@ -301,26 +297,26 @@ app.prepare().then(async () => {
        auctionState.currentBid = data.amount;
        auctionState.leadingTeamId = data.teamId;
        
-       // Call triggerTimer to start/restart the 10s countdown automatically
+       // Call triggerTimer to start/restart the 5s countdown automatically
        triggerTimer();
     });
     
-    socket.on('admin_mark_sold_manual', async () => {
+    socket.on('admin_mark_sold_manual', () => {
          if (auctionState.activePlayerId && auctionState.leadingTeamId) {
              if (auctionState.timerInterval) clearInterval(auctionState.timerInterval);
              auctionState.status = 'sold';
              
-             await db.run('UPDATE players SET status = ?, team_id = ?, sold_price = ? WHERE id = ?', ['sold', auctionState.leadingTeamId, auctionState.currentBid, auctionState.activePlayerId]);
-             await db.run('UPDATE teams SET budget = budget - ?, players_count = players_count + 1 WHERE id = ?', [auctionState.currentBid, auctionState.leadingTeamId]);
+             db.prepare('UPDATE players SET status = ?, team_id = ?, sold_price = ? WHERE id = ?').run('sold', auctionState.leadingTeamId, auctionState.currentBid, auctionState.activePlayerId);
+             db.prepare('UPDATE teams SET budget = budget - ?, players_count = players_count + 1 WHERE id = ?').run(auctionState.currentBid, auctionState.leadingTeamId);
              
-             await exportResultsToExcel(db, io);
+             exportResultsToExcel(db, io);
              broadcastState();
          }
     });
 
-    socket.on('admin_mark_unsold', async () => {
+    socket.on('admin_mark_unsold', () => {
        if (auctionState.activePlayerId) {
-          await db.run('UPDATE players SET status = ? WHERE id = ?', ['unsold', auctionState.activePlayerId]);
+          db.prepare('UPDATE players SET status = ? WHERE id = ?').run('unsold', auctionState.activePlayerId);
           auctionState.activePlayerId = null;
           auctionState.status = 'waiting';
           if (auctionState.timerInterval) clearInterval(auctionState.timerInterval);
@@ -328,38 +324,38 @@ app.prepare().then(async () => {
        }
     });
 
-    // --- NEW: Reset Current Player ---
-    socket.on('admin_reset_player', async () => {
+    // --- Reset Current Player ---
+    socket.on('admin_reset_player', () => {
        if (auctionState.activePlayerId) {
-           const p = await db.get('SELECT status, sold_price, team_id FROM players WHERE id = ?', [auctionState.activePlayerId]);
+           const p = db.prepare('SELECT status, sold_price, team_id FROM players WHERE id = ?').get(auctionState.activePlayerId);
            if (p && p.status === 'sold' && p.team_id) {
                // refund team
-               await db.run('UPDATE teams SET budget = budget + ?, players_count = players_count - 1 WHERE id = ?', [p.sold_price, p.team_id]);
+               db.prepare('UPDATE teams SET budget = budget + ?, players_count = players_count - 1 WHERE id = ?').run(p.sold_price, p.team_id);
                // Unsell player
-               await db.run('UPDATE players SET status = "unsold", team_id = NULL, sold_price = 0 WHERE id = ?', [auctionState.activePlayerId]);
+               db.prepare('UPDATE players SET status = "unsold", team_id = NULL, sold_price = 0 WHERE id = ?').run(auctionState.activePlayerId);
            } else if (p) {
-               await db.run('UPDATE players SET status = "unsold" WHERE id = ?', [auctionState.activePlayerId]);
+               db.prepare('UPDATE players SET status = "unsold" WHERE id = ?').run(auctionState.activePlayerId);
            }
            auctionState.status = 'active';
            auctionState.leadingTeamId = null;
            // reset to base price
-           const playerBaseParams = await db.get('SELECT base_price FROM players WHERE id=?', auctionState.activePlayerId);
+           const playerBaseParams = db.prepare('SELECT base_price FROM players WHERE id=?').get(auctionState.activePlayerId);
            auctionState.currentBid = playerBaseParams ? playerBaseParams.base_price : 1.0; 
            
            if (auctionState.timerInterval) clearInterval(auctionState.timerInterval);
            auctionState.timer = 0;
            
-           await exportResultsToExcel(db, io);
+           exportResultsToExcel(db, io);
            broadcastState();
        }
     });
 
-    // --- NEW: Factory Reset App ---
-    socket.on('admin_reset_auction', async () => {
+    // --- Factory Reset App ---
+    socket.on('admin_reset_auction', () => {
         // Reset all teams back to 150
-        await db.run('UPDATE teams SET budget = 150, players_count = 0');
+        db.prepare('UPDATE teams SET budget = 150, players_count = 0').run();
         // Unsell all players
-        await db.run('UPDATE players SET status = "unsold", team_id = NULL, sold_price = 0');
+        db.prepare('UPDATE players SET status = "unsold", team_id = NULL, sold_price = 0').run();
         
         // Wipe local auction state
         auctionState.activePlayerId = null;
@@ -370,7 +366,7 @@ app.prepare().then(async () => {
         if (auctionState.timerInterval) clearInterval(auctionState.timerInterval);
         
         // Re-export (which will show 150 for all teams and no sold players)
-        await exportResultsToExcel(db, io);
+        exportResultsToExcel(db, io);
         
         broadcastState();
     });
