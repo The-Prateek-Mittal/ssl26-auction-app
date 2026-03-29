@@ -156,7 +156,11 @@ app.prepare().then(() => {
 
   const httpServer = http.createServer(server);
   const io = new Server(httpServer, {
-    cors: { origin: '*' }
+    cors: { origin: '*', methods: ['GET', 'POST'] },
+    transports: ['polling', 'websocket'],
+    allowEIO3: true,
+    pingTimeout: 60000,
+    pingInterval: 25000
   });
 
   server.get('/api/teams', (req, res) => {

@@ -20,7 +20,11 @@ export default function AdminView() {
   };
 
   useEffect(() => {
-    socket = io();
+    const socketUrl = typeof window !== 'undefined' ? window.location.origin : '';
+    socket = io(socketUrl, {
+      transports: ['polling', 'websocket'],
+      withCredentials: false,
+    });
 
     socket.on("sync_state", (data: FullState) => {
       setState(data);
